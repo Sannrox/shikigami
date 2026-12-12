@@ -373,7 +373,7 @@ jobs:
           TAG: ${{ needs.verify-tag.outputs.tag }}
         # "Re-run failed jobs" reuses verify-tag's outputs, so check again here.
         run: bash scripts/release/github-release.sh guard "$TAG"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
       - name: Download draft assets and write SBOM
