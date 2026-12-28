@@ -1,0 +1,1 @@
+{"choices":[{"message":{"content":"Hi","tool_calls":[{"id":"c1","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}

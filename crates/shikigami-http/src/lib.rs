@@ -153,6 +153,17 @@ impl AttemptError {
     }
 }
 
+/// A malformed response body is final: observers may already have seen its text.
+impl From<ModelError> for AttemptError {
+    fn from(error: ModelError) -> Self {
+        Self {
+            error,
+            transient: false,
+            retry_after: None,
+        }
+    }
+}
+
 /// True when a non-success chat-completions response is a prompt that does
 /// not fit the model window. Status is 400/413/422; the body names a
 /// context-length / prompt-too-long refusal, not an output `max_tokens` stop.
@@ -200,9 +211,16 @@ fn text_is_context_length(text: &str) -> bool {
     NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
+/// Most tool calls one streamed turn may carry. The endpoint picks each
+/// call's index, so an index past this is a malformed stream, never an
+/// allocation size.
+const MAX_STREAMED_TOOL_CALLS: usize = 128;
+
 /// A streamed chat completion folded back into the whole-response shape.
 #[derive(Default)]
 struct StreamedTurn {
+    /// Bytes after the last complete line.
+    pending: Vec<u8>,
     content: String,
     /// `(id, name, arguments)` by stream index.
     tool_calls: Vec<(String, String, String)>,
@@ -211,19 +229,33 @@ struct StreamedTurn {
 }
 
 impl StreamedTurn {
+    /// Fold the next bytes of the body. True at the end-of-stream marker;
+    /// anything after it is dropped.
+    fn read_chunk(&mut self, chunk: &[u8]) -> Result<bool, ModelError> {
+        self.pending.extend_from_slice(chunk);
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            if self.read_line(&line)? {
+                self.pending.clear();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Fold one server-sent event line. True at the end-of-stream marker.
-    fn read_line(&mut self, line: &[u8]) -> bool {
+    fn read_line(&mut self, line: &[u8]) -> Result<bool, ModelError> {
         let Ok(line) = std::str::from_utf8(line) else {
-            return false;
+            return Ok(false);
         };
         let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
-            return false;
+            return Ok(false);
         };
         if data == "[DONE]" {
-            return true;
+            return Ok(true);
         }
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
-            return false;
+            return Ok(false);
         };
         if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
             self.usage = Some(usage.clone());
@@ -236,7 +268,7 @@ impl StreamedTurn {
             self.finish_reason = Some(reason.to_owned());
         }
         let Some(delta) = event.pointer("/choices/0/delta") else {
-            return false;
+            return Ok(false);
         };
         if let Some(text) = delta.get("content").and_then(|text| text.as_str()) {
             shikigami_engine::model::emit_text_delta(text);
@@ -248,7 +280,16 @@ impl StreamedTurn {
             .into_iter()
             .flatten()
         {
-            let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+            let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+            let index = usize::try_from(index)
+                .ok()
+                .filter(|index| *index < MAX_STREAMED_TOOL_CALLS)
+                .ok_or_else(|| {
+                    ModelError::Message(format!(
+                        "malformed stream: tool call index {index}, but a turn may carry at most \
+                         {MAX_STREAMED_TOOL_CALLS} calls"
+                    ))
+                })?;
             if index >= self.tool_calls.len() {
                 self.tool_calls.resize(index + 1, Default::default());
             }
@@ -263,10 +304,13 @@ impl StreamedTurn {
                 arguments.push_str(value);
             }
         }
-        false
+        Ok(false)
     }
 
-    fn into_response(self) -> serde_json::Value {
+    /// The folded turn. A last line without a newline still counts.
+    fn into_response(mut self) -> Result<serde_json::Value, ModelError> {
+        let last = std::mem::take(&mut self.pending);
+        self.read_line(&last)?;
         let tool_calls: Vec<_> = self
             .tool_calls
             .into_iter()
@@ -279,13 +323,13 @@ impl StreamedTurn {
                 call
             })
             .collect();
-        serde_json::json!({
+        Ok(serde_json::json!({
             "choices": [{
                 "message": { "content": self.content, "tool_calls": tool_calls },
                 "finish_reason": self.finish_reason,
             }],
             "usage": self.usage,
-        })
+        }))
     }
 }
 
@@ -409,18 +453,12 @@ impl HttpModel {
                 .map_err(AttemptError::permanent);
         }
         let mut turn = StreamedTurn::default();
-        let mut pending = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(AttemptError::permanent)? {
-            pending.extend_from_slice(&chunk);
-            while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = pending.drain(..=end).collect();
-                if turn.read_line(&line) {
-                    return Ok(turn.into_response());
-                }
+            if turn.read_chunk(&chunk)? {
+                break;
             }
         }
-        turn.read_line(&pending);
-        Ok(turn.into_response())
+        Ok(turn.into_response()?)
     }
 
     async fn complete(
@@ -471,46 +509,67 @@ impl HttpModel {
             tokio::time::sleep(failure.retry_after.unwrap_or_else(|| backoff(retry - 1))).await;
         };
 
-        let choice = resp
-            .pointer("/choices/0/message")
-            .ok_or_else(|| ModelError::Message("missing choices".into()))?;
-        let content = choice
-            .get("content")
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mut tool_calls = Vec::new();
-        if let Some(arr) = choice.get("tool_calls").and_then(|t| t.as_array()) {
-            for (i, c) in arr.iter().enumerate() {
-                let id = c
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&format!("call_{i}"))
-                    .to_string();
-                let name = c
-                    .pointer("/function/name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let args_json = c
-                    .pointer("/function/arguments")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("{}")
-                    .to_string();
-                tool_calls.push(ToolCall {
-                    id,
-                    name,
-                    args_json,
-                });
-            }
+        turn_from_response(&resp)
+    }
+}
+
+/// Read a chat completion in the whole-response shape as a model turn.
+fn turn_from_response(resp: &serde_json::Value) -> Result<ModelTurn, ModelError> {
+    let choice = resp
+        .pointer("/choices/0/message")
+        .ok_or_else(|| ModelError::Message("missing choices".into()))?;
+    let content = choice
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = choice.get("tool_calls").and_then(|t| t.as_array()) {
+        for (i, c) in arr.iter().enumerate() {
+            let id = c
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&format!("call_{i}"))
+                .to_string();
+            let name = c
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args_json = c
+                .pointer("/function/arguments")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}")
+                .to_string();
+            tool_calls.push(ToolCall {
+                id,
+                name,
+                args_json,
+            });
         }
-        let usage = resp.get("usage").and_then(token_usage_from_openai);
-        Ok(ModelTurn {
-            content,
-            tool_calls,
-            usage,
-            finish_reason: finish_reason_from_openai(&resp),
-        })
+    }
+    let usage = resp.get("usage").and_then(token_usage_from_openai);
+    Ok(ModelTurn {
+        content,
+        tool_calls,
+        usage,
+        finish_reason: finish_reason_from_openai(resp),
+    })
+}
+
+/// Fuzz entry: read `data` the way the adapter reads a success body, once as
+/// an event stream and once as a whole response. An error is a fine outcome;
+/// a panic or a runaway allocation is the bug. Exists only for `fuzz/`
+/// (cargo-fuzz sets `cfg(fuzzing)`) and the test that replays its inputs.
+#[cfg(any(test, fuzzing))]
+pub fn fuzz_response_body(data: &[u8]) {
+    let mut turn = StreamedTurn::default();
+    let _ = turn
+        .read_chunk(data)
+        .and_then(|_| turn.into_response())
+        .and_then(|resp| turn_from_response(&resp));
+    if let Ok(resp) = serde_json::from_slice(data) {
+        let _ = turn_from_response(&resp);
     }
 }
 
@@ -1080,6 +1139,37 @@ mod tests {
         assert_eq!(usage.cached_input_tokens, None);
         assert_eq!(usage.cache_creation_input_tokens, None);
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_hostile_tool_call_index_is_a_model_error() {
+        let (base, server) = scripted_provider(vec![concat!(
+            "200 OK\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"function":{"name":"x"}}]}}]}"#,
+            "\n\n"
+        )]);
+        let model = provider_model(&base, "SHIKIGAMI_HTTP_HOSTILE_INDEX_KEY");
+
+        let (turn, notes) = collect_retry_notes(model.next_turn("system", &[], &[])).await;
+
+        let error = turn.unwrap_err();
+        assert!(error.to_string().contains("tool call index"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(notes.is_empty(), "a malformed stream is not retried");
+    }
+
+    #[test]
+    fn saved_fuzz_inputs_replay_without_a_panic() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fuzz/regressions/http_response");
+        let mut replayed = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            eprintln!("replaying {}", path.display());
+            fuzz_response_body(&std::fs::read(&path).unwrap());
+            replayed += 1;
+        }
+        assert!(replayed > 0, "no saved inputs in {}", dir.display());
     }
 
     #[tokio::test]
