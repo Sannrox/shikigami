@@ -31,7 +31,9 @@ Human documentation index: [docs/README.md](docs/README.md).
 - `cargo fmt` formats Rust code before review.
 - `cargo test` runs the normal unit and integration test suite.
 - `cargo clippy --all-targets --locked -- -D warnings` is required for
-  ship-level local gates (matches CI / `make validate`).
+  ship-level local gates (matches CI / `make validate`). `make validate` also
+  rejects `unwrap`, `expect`, `panic!`, and `unsafe` in library code; see
+  [docs/project-verification.md](docs/project-verification.md#library-lints).
 - `cargo run --bin shikigami -- doctor` prints effective settings and adapter health.
 - `cargo run --bin shikigami -- --config examples/local-run.toml run "demo" --keep-workspace`
   exercises an offline scripted run.

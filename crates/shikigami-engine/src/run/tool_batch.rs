@@ -316,7 +316,9 @@ impl<'a> DurableToolBatch<'a> {
                         .spans
                         .tool_outbound(&stable_tool_call_id(&call, turn_number, i));
                 set.spawn(Outbound::scope(outbound, async move {
-                    let _permit = sem.acquire().await.expect("semaphore");
+                    let Ok(_permit) = sem.acquire().await else {
+                        return (i, call, Err("parallel batch is closed".into()));
+                    };
                     let stable_call_id = stable_tool_call_id(&call, turn_number, i);
                     if !tools.is_enabled(&call.name) {
                         // Same pre-authorize gate as the serial path: a

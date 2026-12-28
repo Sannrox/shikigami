@@ -250,7 +250,10 @@ impl FallbackAuthorization {
                 None => serde_json::Value::Null,
             },
         );
-        fields.insert("lease", serde_json::to_value(lease).expect("lease map"));
+        fields.insert(
+            "lease",
+            serde_json::to_value(lease).map_err(|_| FallbackDenial::Unverifiable)?,
+        );
         fields.insert(
             "policy_revision",
             serde_json::Value::from(self.policy_revision.clone()),

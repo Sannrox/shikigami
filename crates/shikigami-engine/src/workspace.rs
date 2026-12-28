@@ -351,6 +351,7 @@ fn openat_dir_nofollow(dir_fd: i32, name: &std::ffi::OsStr) -> Result<OwnedFd, W
     let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
     // SAFETY: `c_name` is a NUL-terminated file name; `dir_fd` is a live
     // directory descriptor opened with O_DIRECTORY.
+    #[expect(unsafe_code, reason = "`openat` has no safe std API")]
     let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) };
     if fd < 0 {
         return Err(cannot_open(
@@ -359,7 +360,9 @@ fn openat_dir_nofollow(dir_fd: i32, name: &std::ffi::OsStr) -> Result<OwnedFd, W
         ));
     }
     // SAFETY: `openat` returned a new owned descriptor on success.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    #[expect(unsafe_code, reason = "taking ownership of a raw descriptor is unsafe")]
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    Ok(fd)
 }
 
 #[cfg(unix)]
@@ -373,6 +376,7 @@ fn copy_file_at_nofollow(
     let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     // SAFETY: `c_name` is a NUL-terminated file name; `dir_fd` is a live
     // directory descriptor opened with O_DIRECTORY.
+    #[expect(unsafe_code, reason = "`openat` has no safe std API")]
     let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) };
     if fd < 0 {
         return Err(cannot_open(
@@ -381,7 +385,9 @@ fn copy_file_at_nofollow(
         ));
     }
     // SAFETY: `openat` returned a new owned descriptor on success.
-    let mut src = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    #[expect(unsafe_code, reason = "taking ownership of a raw descriptor is unsafe")]
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut src = File::from(fd);
     let metadata = src.metadata()?;
     if !metadata.is_file() {
         return Err(WorkspaceError::Io(io::Error::new(
@@ -401,6 +407,7 @@ fn copy_file_at_nofollow(
 #[cfg(unix)]
 fn zero_errno() {
     // SAFETY: errno is a thread-local slot; we only write the calling thread.
+    #[expect(unsafe_code, reason = "resetting errno has no safe std API")]
     unsafe {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -419,15 +426,18 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, WorkspaceError>
     use std::os::unix::ffi::OsStrExt;
 
     // SAFETY: `dir_fd` is a live directory descriptor; `dup` clones it.
+    #[expect(unsafe_code, reason = "`dup` has no safe std API")]
     let dup = unsafe { libc::dup(dir_fd) };
     if dup < 0 {
         return Err(io::Error::last_os_error().into());
     }
     // SAFETY: `dup` is an open directory fd; `fdopendir` takes ownership on success.
+    #[expect(unsafe_code, reason = "`fdopendir` has no safe std API")]
     let dirp = unsafe { libc::fdopendir(dup) };
     if dirp.is_null() {
         let error = io::Error::last_os_error();
         // SAFETY: `fdopendir` failed, so we still own `dup`.
+        #[expect(unsafe_code, reason = "`close` has no safe std API")]
         unsafe {
             libc::close(dup);
         }
@@ -437,6 +447,7 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, WorkspaceError>
     impl Drop for CloseDir {
         fn drop(&mut self) {
             // SAFETY: `fdopendir` succeeded; `closedir` owns and closes the stream.
+            #[expect(unsafe_code, reason = "`closedir` has no safe std API")]
             unsafe {
                 libc::closedir(self.0);
             }
@@ -447,6 +458,7 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, WorkspaceError>
     loop {
         zero_errno();
         // SAFETY: `dirp` is a live `DIR*` owned by `_dir` for this loop.
+        #[expect(unsafe_code, reason = "`readdir` has no safe std API")]
         let ent = unsafe { libc::readdir(dirp) };
         if ent.is_null() {
             let error = io::Error::last_os_error();
@@ -456,6 +468,7 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, WorkspaceError>
             return Err(error.into());
         }
         // SAFETY: `readdir` returned a dirent whose `d_name` is NUL-terminated.
+        #[expect(unsafe_code, reason = "reading a dirent name is unsafe")]
         let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
         let name = std::ffi::OsStr::from_bytes(c_name.to_bytes()).to_os_string();
         if name == "." || name == ".." {
@@ -464,8 +477,10 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, WorkspaceError>
         let c_name = cstring_name(&name)?;
         // SAFETY: `libc::stat` is a C POD struct; zero is a valid bit pattern
         // before `fstatat` fills it.
+        #[expect(unsafe_code, reason = "`fstatat` needs a C struct to fill")]
         let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
         // SAFETY: `dir_fd` is a live directory descriptor; `c_name` is NUL-terminated.
+        #[expect(unsafe_code, reason = "`fstatat` has no safe std API")]
         let rc = unsafe {
             libc::fstatat(
                 dir_fd,

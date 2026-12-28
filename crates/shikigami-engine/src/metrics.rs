@@ -329,6 +329,8 @@ fn process_is_alive(directory: &Path, persisted: &PersistedMetrics) -> bool {
     }
     #[cfg(unix)]
     {
+        // SAFETY: signal 0 only checks that the process exists; no memory is passed.
+        #[expect(unsafe_code, reason = "`kill` has no safe std API")]
         let result = unsafe { libc::kill(persisted.process_id as libc::pid_t, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }

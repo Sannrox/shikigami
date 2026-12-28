@@ -13,8 +13,8 @@ const DISPOSITION_STATUSES: [&str; 2] = ["proposed", "recorded"];
 pub fn severity_rank(severity: &str) -> Option<u8> {
     SEVERITIES
         .iter()
-        .position(|name| *name == severity)
-        .map(|index| u8::try_from(index + 1).expect("severity rank fits u8"))
+        .zip(1..)
+        .find_map(|(name, rank)| (*name == severity).then_some(rank))
 }
 
 /// A proposed explanation. Never a measured fact and never mixed into evidence.

@@ -303,15 +303,16 @@ pub fn export_replay_inputs(
             None
         }
     };
-    if !missing.is_empty() {
+    let (true, Some(prompt_base), Some((snapshot, inputs_digest))) =
+        (missing.is_empty(), prompt_base, snapshot)
+    else {
         return Ok(incomplete_export_with_approval(
             run_id,
             missing,
             "original replay bindings are not fully retained",
             approval_id,
         ));
-    }
-    let (snapshot, inputs_digest) = snapshot.expect("inputs retained");
+    };
     let (prompt_body, skill_loading) = {
         if !skill_sources_are_retained(&snapshot, &config.context) {
             return Ok(incomplete_export_with_approval(
@@ -324,11 +325,7 @@ pub fn export_replay_inputs(
         let rules = crate::context::load_project_rules(&snapshot, &config.context);
         // Replay offers `load_skill` (see `replay_config`), so packs are lazy.
         let skills = crate::context::skill_context(&snapshot, &config.context, true);
-        let mut prompt = crate::context::compose_system_prompt(
-            prompt_base.expect("prompt retained"),
-            &rules,
-            &skills.eager,
-        );
+        let mut prompt = crate::context::compose_system_prompt(prompt_base, &rules, &skills.eager);
         crate::context::append_skill_catalog(&mut prompt, &skills.catalog);
         (prompt, !skills.catalog.is_empty())
     };
@@ -1179,12 +1176,15 @@ fn openat_dir_nofollow(
     })?;
     let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
     // SAFETY: `c_name` is NUL-terminated; `dir_fd` is a live directory descriptor.
+    #[expect(unsafe_code, reason = "`openat` has no safe std API")]
     let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `openat` returned a new owned descriptor on success.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    #[expect(unsafe_code, reason = "taking ownership of a raw descriptor is unsafe")]
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    Ok(fd)
 }
 
 #[cfg(unix)]
@@ -1202,17 +1202,21 @@ fn openat_file_nofollow(
     })?;
     let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     // SAFETY: `c_name` is NUL-terminated; `dir_fd` is a live directory descriptor.
+    #[expect(unsafe_code, reason = "`openat` has no safe std API")]
     let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `openat` returned a new owned descriptor on success.
-    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    #[expect(unsafe_code, reason = "taking ownership of a raw descriptor is unsafe")]
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    Ok(std::fs::File::from(fd))
 }
 
 #[cfg(unix)]
 fn zero_errno() {
     // SAFETY: errno is a thread-local slot; we only write the calling thread.
+    #[expect(unsafe_code, reason = "resetting errno has no safe std API")]
     unsafe {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -1231,15 +1235,18 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, ReplayError> {
     use std::os::unix::ffi::OsStrExt;
 
     // SAFETY: `dir_fd` is a live directory descriptor; `dup` clones it.
+    #[expect(unsafe_code, reason = "`dup` has no safe std API")]
     let dup = unsafe { libc::dup(dir_fd) };
     if dup < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     // SAFETY: `dup` is an open directory fd; `fdopendir` takes ownership on success.
+    #[expect(unsafe_code, reason = "`fdopendir` has no safe std API")]
     let dirp = unsafe { libc::fdopendir(dup) };
     if dirp.is_null() {
         let error = std::io::Error::last_os_error();
         // SAFETY: `fdopendir` failed, so we still own `dup`.
+        #[expect(unsafe_code, reason = "`close` has no safe std API")]
         unsafe {
             libc::close(dup);
         }
@@ -1249,6 +1256,7 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, ReplayError> {
     impl Drop for CloseDir {
         fn drop(&mut self) {
             // SAFETY: `fdopendir` succeeded; `closedir` owns and closes the stream.
+            #[expect(unsafe_code, reason = "`closedir` has no safe std API")]
             unsafe {
                 libc::closedir(self.0);
             }
@@ -1259,6 +1267,7 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, ReplayError> {
     loop {
         zero_errno();
         // SAFETY: `dirp` is a live `DIR*` owned by `_dir` for this loop.
+        #[expect(unsafe_code, reason = "`readdir` has no safe std API")]
         let ent = unsafe { libc::readdir(dirp) };
         if ent.is_null() {
             let error = std::io::Error::last_os_error();
@@ -1268,6 +1277,7 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, ReplayError> {
             return Err(error.into());
         }
         // SAFETY: `readdir` returned a dirent whose `d_name` is NUL-terminated.
+        #[expect(unsafe_code, reason = "reading a dirent name is unsafe")]
         let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
         let name = std::ffi::OsStr::from_bytes(c_name.to_bytes()).to_os_string();
         if name == "." || name == ".." {
@@ -1276,8 +1286,10 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, ReplayError> {
         let c_name = cstring_name(&name)?;
         // SAFETY: `libc::stat` is a C POD struct; zero is a valid bit pattern
         // before `fstatat` fills it.
+        #[expect(unsafe_code, reason = "`fstatat` needs a C struct to fill")]
         let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
         // SAFETY: `dir_fd` is a live directory descriptor; `c_name` is NUL-terminated.
+        #[expect(unsafe_code, reason = "`fstatat` has no safe std API")]
         let rc = unsafe {
             libc::fstatat(
                 dir_fd,
@@ -1306,8 +1318,8 @@ fn read_dir_nofollow(dir_fd: i32) -> Result<Vec<DirentNofollow>, ReplayError> {
 
 /// Digest for a replay workspace with no files.
 pub fn empty_workspace_digest() -> String {
-    canonical_digest(&Vec::<(String, u64, String)>::new())
-        .expect("an empty workspace inventory is serializable")
+    // The canonical JSON of an empty inventory.
+    digest_bytes(b"[]")
 }
 
 fn canonical_json<T: Serialize>(value: &T) -> Result<Vec<u8>, ReplayError> {

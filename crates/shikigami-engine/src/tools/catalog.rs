@@ -161,12 +161,15 @@ fn write_plan_jail_file_unix(workspace: &std::path::Path, content: &[u8]) -> std
         libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     // SAFETY: `c"plan.md"` is NUL-terminated; `dir` is a live directory
     // descriptor opened with O_DIRECTORY | O_NOFOLLOW.
+    #[expect(unsafe_code, reason = "`openat` has no safe std API")]
     let fd = unsafe { libc::openat(dir.as_raw_fd(), c"plan.md".as_ptr(), flags, 0o644) };
     if fd < 0 {
         return Err(denied_open(std::io::Error::last_os_error()));
     }
     // SAFETY: `openat` returned a new owned descriptor on success.
-    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    #[expect(unsafe_code, reason = "taking ownership of a raw descriptor is unsafe")]
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut file = std::fs::File::from(fd);
     let meta = file.metadata()?;
     if !meta.is_file() || file_link_count(&meta) > 1 {
         return Err(plan_jail_write_denied());

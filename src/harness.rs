@@ -90,6 +90,10 @@ pub struct DoctorReport {
 impl DoctorReport {
     pub const SCHEMA_VERSION: u32 = 1;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the public signature is infallible, and plain derived fields always serialize"
+    )]
     pub fn to_json_value(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("DoctorReport is always serializable")
     }
