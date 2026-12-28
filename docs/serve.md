@@ -36,11 +36,45 @@ Under `$SHIKIGAMI_STATE` (default: `~/.shikigami/projects/<encoded-cwd>`):
 ```text
 queue/
   inbox/          # drop *.json jobs here
-  processing/     # claimed by the daemon
+  processing/     # claimed by the running daemon
   done/           # successful jobs + *.result.json
   failed/         # failures / parked + *.result.json or *.error.txt
   health.json     # process health snapshot
+  serve.lock      # held by the running daemon
 ```
+
+## Restart after a crash
+
+A daemon that is killed leaves its claimed jobs in `processing/`. The next
+start on the same state directory settles each one before it admits or claims
+work, so capacity counts only live jobs:
+
+| Claimed job | Outcome |
+| --- | --- |
+| Its result was already recorded | Filed in `done/` or `failed/` with that result; not run again |
+| Sets `logical_operation_id` | `failed/`: the interrupted run may already have applied the operation |
+| Has attempts left under `--retry-limit` | Back in `inbox/` as the next attempt; the agent turn runs again from the start |
+| Has none left (the default limit is `0`) | `failed/` |
+
+Jobs archived this way have the reason in `failed/*.error.txt`. To run one
+again, check what the interrupted run did, then submit it as a new job. A crash
+during recovery is safe: the next start continues with the remaining jobs.
+
+## One daemon per state directory
+
+A daemon holds an exclusive lock on `queue/serve.lock` while it lives. A second
+`serve` on the same state directory exits with an error that names the queue
+directory and leaves its jobs alone, including with `--max-jobs`. `serve` also
+refuses to start when the lock cannot be taken, for example on a filesystem
+without file locks. To run several daemons, give each its own `--state`.
+
+The operating system releases the lock when the daemon exits or is killed, so a
+restart needs no cleanup. Do not delete `serve.lock` while a daemon runs.
+Programs that drop job files into `inbox/` do not need the lock.
+
+Upgrading from 3.0.0 or earlier: those releases do not take the lock. Stop the
+old daemon before the first start of the new one, or the new one treats the old
+one's running jobs as left behind and may run them again.
 
 ## Job file (`inbox/*.json`)
 

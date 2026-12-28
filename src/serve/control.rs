@@ -435,7 +435,7 @@ mod tests {
         let harness = Harness::from_config(config, state.clone()).unwrap();
         let layout = QueueLayout::under_state(state.path());
         layout.ensure().unwrap();
-        let queue = FilesystemQueue::new(&layout);
+        let queue = FilesystemQueue::open(&layout).unwrap();
         let runtime = ServeRuntimeOptions {
             queue_capacity: 1,
             ..ServeRuntimeOptions::default()
