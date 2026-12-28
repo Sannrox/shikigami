@@ -36,11 +36,32 @@ Under `$SHIKIGAMI_STATE` (default: `~/.shikigami/projects/<encoded-cwd>`):
 ```text
 queue/
   inbox/          # drop *.json jobs here
-  processing/     # claimed by the daemon
+  processing/     # claimed by the running daemon
   done/           # successful jobs + *.result.json
   failed/         # failures / parked + *.result.json or *.error.txt
   health.json     # process health snapshot
 ```
+
+## Restart after a crash
+
+A daemon that is killed leaves its claimed jobs in `processing/`. The next
+start on the same state directory settles each one before it admits or claims
+work, so capacity counts only live jobs:
+
+| Claimed job | Outcome |
+| --- | --- |
+| Its result was already recorded | Filed in `done/` or `failed/` with that result; not run again |
+| Sets `logical_operation_id` | `failed/`: the interrupted run may already have applied the operation |
+| Has attempts left under `--retry-limit` | Back in `inbox/` as the next attempt; the agent turn runs again from the start |
+| Has none left (the default limit is `0`) | `failed/` |
+
+Jobs archived this way have the reason in `failed/*.error.txt`. To run one
+again, check what the interrupted run did, then submit it as a new job. A crash
+during recovery is safe: the next start continues with the remaining jobs.
+
+Run one daemon per state directory, and stop the old one before starting its
+replacement. Nothing prevents a second daemon from starting, and it would treat
+the first one's running jobs as left behind by a crash.
 
 ## Job file (`inbox/*.json`)
 

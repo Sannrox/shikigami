@@ -1,6 +1,6 @@
 //! Filesystem serve poll-and-drain loop behind the thin host entry.
 //!
-//! Owns concurrency, idle poll, `max_jobs`, graceful drain, health writes,
+//! Owns crash recovery at start, concurrency, idle poll, `max_jobs`, graceful drain, health writes,
 //! and control-task abort. Queue lifecycle and HTTP control stay in their
 //! private modules.
 
@@ -25,11 +25,16 @@ pub(super) async fn run_until_shutdown(
     control: Option<ControlOptions>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<u64, ServeError> {
+    // Bind before recovery: a start that cannot serve leaves the queue alone.
+    let listener = match &control {
+        Some(control) => Some(TcpListener::bind(control.bind).await?),
+        None => None,
+    };
+    queue.recover(runtime.retry_limit)?;
     let running = Arc::new(AtomicBool::new(true));
     queue.write_health(&running, 0, None, &runtime)?;
 
-    let control_task = if let Some(control) = control {
-        let listener = TcpListener::bind(control.bind).await?;
+    let control_task = if let Some((control, listener)) = control.zip(listener) {
         let control_harness = harness.clone();
         let control_queue = queue.clone();
         let control_shutdown = shutdown.clone();

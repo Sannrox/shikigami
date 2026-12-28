@@ -154,8 +154,8 @@ pub struct ServeRuntimeOptions {
     /// Maximum number of queued and processing filesystem jobs accepted by
     /// the HTTP intake surface.
     pub queue_capacity: usize,
-    /// Number of local retries after a harness error. Governance-plane retry
-    /// semantics remain plane-owned.
+    /// Number of local retries after a harness error or a daemon crash.
+    /// Governance-plane retry semantics remain plane-owned.
     pub retry_limit: u32,
 }
 
