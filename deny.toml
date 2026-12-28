@@ -16,6 +16,8 @@ targets = [
 [advisories]
 version = 2
 yanked = "warn"
+# Explicit: since cargo-deny 0.22 the default covers only direct dependencies.
+unmaintained = "all"
 # Unsound/unmaintained advisories are still surfaced; ignore only with rationale.
 ignore = []
 
