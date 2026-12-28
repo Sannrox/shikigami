@@ -560,7 +560,10 @@ impl ModelPort for ScriptedModel {
         _tools: &[ToolDef],
     ) -> Result<ModelTurn, ModelError> {
         let index = {
-            let mut cursor = self.cursor.lock().expect("script cursor lock");
+            let mut cursor = self
+                .cursor
+                .lock()
+                .map_err(|_| ModelError::Message("script cursor lock poisoned".into()))?;
             let index = *cursor;
             if index >= self.turns.len() {
                 return Err(ModelError::ScriptExhausted);

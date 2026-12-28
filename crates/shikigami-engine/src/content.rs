@@ -1047,11 +1047,10 @@ struct ToolArgumentsPointer {
     shikigami_content_arguments_part_id: String,
 }
 
-pub(crate) fn tool_arguments_pointer(part_id: &str) -> String {
-    serde_json::to_string(&ToolArgumentsPointer {
+pub(crate) fn tool_arguments_pointer(part_id: &str) -> Result<String, ContentError> {
+    Ok(serde_json::to_string(&ToolArgumentsPointer {
         shikigami_content_arguments_part_id: part_id.into(),
-    })
-    .expect("tool argument pointer is serializable")
+    })?)
 }
 
 /// Part id stored in content-run `ToolCall.args_json` instead of the JSON arguments.

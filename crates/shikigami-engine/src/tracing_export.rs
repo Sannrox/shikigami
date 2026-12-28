@@ -725,6 +725,10 @@ fn otlp_http_url(endpoint: &str) -> String {
     }
 }
 
+fn encode_payload(payload: &Value) -> Result<Vec<u8>, TracingExportError> {
+    serde_json::to_vec(payload).map_err(|error| TracingExportError::Message(error.to_string()))
+}
+
 /// Appends one OTLP JSON document as a line. Each line is one complete
 /// write, so a crash can cut only the last line.
 fn append_file(path: &Path, payload: &Value) -> Result<(), TracingExportError> {
@@ -733,7 +737,7 @@ fn append_file(path: &Path, payload: &Value) -> Result<(), TracingExportError> {
     {
         fs::create_dir_all(parent)?;
     }
-    let mut line = serde_json::to_vec(payload).expect("otlp json");
+    let mut line = encode_payload(payload)?;
     line.push(b'\n');
     fs::OpenOptions::new()
         .create(true)
@@ -763,7 +767,7 @@ async fn post_otlp_http(url: &str, payload: &Value) -> Result<(), TracingExportE
     let response = client
         .post(url)
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(payload).expect("otlp json"))
+        .body(encode_payload(payload)?)
         .send()
         .await
         .map_err(|error| TracingExportError::Message(error.to_string()))?;

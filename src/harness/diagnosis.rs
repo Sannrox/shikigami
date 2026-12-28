@@ -147,8 +147,13 @@ pub(super) fn doctor(harness: &Harness) -> DoctorReport {
 pub(super) fn doctor_json(harness: &Harness, report: &DoctorReport) -> serde_json::Value {
     let mut value = report.to_json_value();
     let standing = standing_for_doctor(harness);
-    value["standing"] =
+    #[expect(
+        clippy::expect_used,
+        reason = "the doctor signature is infallible, and plain derived fields always serialize"
+    )]
+    let standing_json =
         serde_json::to_value(&standing).expect("StandingContext is always serializable");
+    value["standing"] = standing_json;
     value["standing_bytes"] = serde_json::json!(standing.bytes);
     value
 }

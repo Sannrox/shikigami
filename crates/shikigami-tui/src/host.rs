@@ -147,6 +147,9 @@ impl Termination {
 
     pub(crate) fn reraise(self) {
         if let Some(signal) = self.received {
+            // SAFETY: `signal` is a valid signal number and `SIG_DFL` installs no
+            // handler of ours; neither call takes a pointer to our memory.
+            #[expect(unsafe_code, reason = "`signal` has no safe std API")]
             unsafe {
                 libc::signal(signal, libc::SIG_DFL);
                 libc::raise(signal);
@@ -216,16 +219,29 @@ pub(crate) struct StderrSilence {
 impl StderrSilence {
     pub(crate) fn apply() -> Option<Self> {
         use std::os::fd::AsRawFd;
+        // SAFETY: `dup` takes a descriptor number and reports a closed one.
+        #[expect(unsafe_code, reason = "`dup` has no safe std API")]
         let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
         if saved < 0 {
             return None;
         }
         let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") else {
-            unsafe { libc::close(saved) };
+            // SAFETY: `saved` is the descriptor `dup` returned; nothing else owns it.
+            #[expect(unsafe_code, reason = "`close` has no safe std API")]
+            unsafe {
+                libc::close(saved);
+            }
             return None;
         };
-        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
-            unsafe { libc::close(saved) };
+        // SAFETY: `null` is open for the call; `dup2` replaces only stderr.
+        #[expect(unsafe_code, reason = "`dup2` has no safe std API")]
+        let redirected = unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) };
+        if redirected < 0 {
+            // SAFETY: `saved` is the descriptor `dup` returned; nothing else owns it.
+            #[expect(unsafe_code, reason = "`close` has no safe std API")]
+            unsafe {
+                libc::close(saved);
+            }
             return None;
         }
         Some(Self { saved })
@@ -235,6 +251,9 @@ impl StderrSilence {
 #[cfg(unix)]
 impl Drop for StderrSilence {
     fn drop(&mut self) {
+        // SAFETY: `self` owns `saved`, the open duplicate `apply` made of stderr,
+        // and closes it once, here.
+        #[expect(unsafe_code, reason = "`dup2` has no safe std API")]
         unsafe {
             libc::dup2(self.saved, libc::STDERR_FILENO);
             libc::close(self.saved);

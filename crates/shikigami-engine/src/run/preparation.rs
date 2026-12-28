@@ -587,10 +587,12 @@ fn initial_state(
             .park
             .as_ref()
             .is_some_and(|park| park.kind == crate::checkpoint::ParkKind::Approval);
+        let not_parked = || RunError::Message(format!("run {resume_id} is not parked"));
         let park_tool_call_id = checkpoint
             .park
             .as_ref()
-            .map(|park| park.tool_call_id.clone());
+            .map(|park| park.tool_call_id.clone())
+            .ok_or_else(not_parked);
         let park_reason = checkpoint.park.as_ref().map(|park| park.reason.clone());
         let mut messages = checkpoint.messages;
         if escalate_park {
@@ -603,13 +605,13 @@ fn initial_state(
             messages.push(ChatMessage {
                 role: "tool".into(),
                 content: format!("operator answer: {answer}"),
-                tool_call_id: park_tool_call_id.expect("escalate park"),
+                tool_call_id: park_tool_call_id?,
                 tool_calls: vec![],
             });
         } else if ask_park {
             match request.resume_ask {
                 Some(super::AskDecision::Deny) => {
-                    let park = checkpoint.park.as_ref().expect("ask park");
+                    let park = checkpoint.park.as_ref().ok_or_else(not_parked)?;
                     let call_id = if park.allow_call_id.is_empty() {
                         park.tool_call_id.clone()
                     } else {
@@ -634,7 +636,7 @@ fn initial_state(
                     messages.push(ChatMessage {
                         role: "tool".into(),
                         content: "permission denied".into(),
-                        tool_call_id: park_tool_call_id.expect("ask park"),
+                        tool_call_id: park_tool_call_id?,
                         tool_calls: vec![],
                     });
                 }
@@ -651,7 +653,7 @@ fn initial_state(
                     messages.push(ChatMessage {
                         role: "tool".into(),
                         content: "plan rejected".into(),
-                        tool_call_id: park_tool_call_id.expect("plan park"),
+                        tool_call_id: park_tool_call_id?,
                         tool_calls: vec![],
                     });
                 }
@@ -665,7 +667,7 @@ fn initial_state(
                     messages.push(ChatMessage {
                         role: "tool".into(),
                         content: format!("plan accepted {digest}"),
-                        tool_call_id: park_tool_call_id.expect("plan park"),
+                        tool_call_id: park_tool_call_id?,
                         tool_calls: vec![],
                     });
                 }

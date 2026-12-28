@@ -420,7 +420,9 @@ pub(crate) fn kill_process_group(pid: Option<u32>) {
     if let Some(pid) = pid
         && pid > 1
     {
-        // Negative pid targets the process group.
+        // SAFETY: `kill` takes no pointers. The negative pid targets the process
+        // group, and `pid > 1` rules out our own group and every process.
+        #[expect(unsafe_code, reason = "`kill` has no safe std API")]
         unsafe {
             let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
         }

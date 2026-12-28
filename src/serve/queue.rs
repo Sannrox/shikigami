@@ -2,9 +2,8 @@ use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
@@ -38,6 +37,14 @@ struct QueueCache {
     inbox_file_reads: u64,
     #[cfg(test)]
     health_writes: u64,
+}
+
+impl QueueCache {
+    fn invalidate_inbox(&mut self) {
+        self.inbox_idle = false;
+        self.inbox_mtime = None;
+        self.last_health = None;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -97,8 +104,9 @@ impl FilesystemQueue {
             job.job_id = Some(Uuid::new_v4().to_string());
         }
         let path = self.layout.inbox.join(inbox_filename(job.priority));
+        let mut cache = self.cache()?;
         write_atomic(&path, &serde_json::to_vec_pretty(&job)?)?;
-        self.invalidate_inbox_cache();
+        cache.invalidate_inbox();
         Ok(Admission::Accepted(job))
     }
 
@@ -202,12 +210,13 @@ impl FilesystemQueue {
             .admission_lock
             .lock()
             .map_err(|_| ServeError::Message("queue admission lock poisoned".into()))?;
+        let mut cache = self.cache()?;
         write_atomic(job_path, &serde_json::to_vec_pretty(&next_attempt(job))?)?;
         std::fs::rename(
             job_path,
             self.layout.inbox.join(inbox_filename(job.priority)),
         )?;
-        self.invalidate_inbox_cache();
+        cache.invalidate_inbox();
         Ok(())
     }
 
@@ -277,8 +286,11 @@ impl FilesystemQueue {
             "{original_name}.processing-{}.json",
             Uuid::new_v4()
         ));
-        std::fs::rename(&source, &destination)?;
-        self.invalidate_inbox_cache();
+        {
+            let mut cache = self.cache()?;
+            std::fs::rename(&source, &destination)?;
+            cache.invalidate_inbox();
+        }
         let raw = std::fs::read(&destination)?;
         self.record_inbox_read();
         Ok(Some(ClaimedJob {
@@ -368,7 +380,7 @@ impl FilesystemQueue {
         };
         let serialized = serde_json::to_string(&status)?;
         {
-            let mut cache = self.cache.lock().expect("queue cache lock");
+            let mut cache = self.cache()?;
             if cache.last_health.as_deref() == Some(serialized.as_str()) {
                 return Ok(());
             }
@@ -384,11 +396,12 @@ impl FilesystemQueue {
 
     pub(super) fn health(&self) -> Vec<u8> {
         std::fs::read(&self.layout.health).unwrap_or_else(|_| {
-            serde_json::to_vec(&serde_json::json!({
+            serde_json::json!({
                 "ok": true,
                 "product": crate::PRODUCT
-            }))
-            .expect("static health response serializes")
+            })
+            .to_string()
+            .into_bytes()
         })
     }
 
@@ -413,23 +426,24 @@ impl FilesystemQueue {
 
     fn inbox_is_idle(&self) -> Result<bool, ServeError> {
         let mtime = dir_mtime(&self.layout.inbox);
-        let cache = self.cache.lock().expect("queue cache lock");
+        let cache = self.cache()?;
         Ok(cache.inbox_idle && cache.inbox_mtime == mtime && mtime.is_some())
     }
 
     fn mark_inbox_idle(&self) -> Result<(), ServeError> {
         let mtime = dir_mtime(&self.layout.inbox);
-        let mut cache = self.cache.lock().expect("queue cache lock");
+        let mut cache = self.cache()?;
         cache.inbox_idle = true;
         cache.inbox_mtime = mtime;
         Ok(())
     }
 
-    fn invalidate_inbox_cache(&self) {
-        let mut cache = self.cache.lock().expect("queue cache lock");
-        cache.inbox_idle = false;
-        cache.inbox_mtime = None;
-        cache.last_health = None;
+    /// Take this before moving a job: a poisoned cache then refuses the move
+    /// instead of failing after it.
+    fn cache(&self) -> Result<MutexGuard<'_, QueueCache>, ServeError> {
+        self.cache
+            .lock()
+            .map_err(|_| ServeError::Message("queue cache lock poisoned".into()))
     }
 
     fn record_inbox_read(&self) {
@@ -620,8 +634,7 @@ fn dir_mtime(path: &Path) -> Option<SystemTime> {
 }
 
 fn inbox_priority_key(priority: i32) -> u32 {
-    u32::try_from(i64::from(i32::MAX) - i64::from(priority))
-        .expect("i32 priority maps into a u32 sort key")
+    i32::MAX.abs_diff(priority)
 }
 
 fn inbox_filename(priority: i32) -> String {
@@ -725,6 +738,26 @@ mod tests {
         assert_eq!(claimed.job.unwrap().task, "filename-high");
         assert!(queue.claim_next().unwrap().is_some());
         assert_eq!(queue.inbox_file_reads(), 2);
+    }
+
+    #[test]
+    fn poisoned_cache_refuses_jobs_without_moving_them() {
+        let directory = tempdir().unwrap();
+        let layout = QueueLayout::under_state(directory.path());
+        let queue = FilesystemQueue::open(&layout).unwrap();
+        queue.admit(job("queued", 0), 8).unwrap();
+        let poisoner = queue.clone();
+        std::thread::spawn(move || {
+            let _cache = poisoner.cache.lock().unwrap();
+            panic!("poison the queue cache");
+        })
+        .join()
+        .unwrap_err();
+
+        assert!(queue.admit(job("late", 0), 8).is_err());
+        assert!(queue.claim_next().is_err());
+        assert_eq!(json_files(&layout.inbox).unwrap().len(), 1);
+        assert!(json_files(&layout.processing).unwrap().is_empty());
     }
 
     #[test]

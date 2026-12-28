@@ -22,6 +22,15 @@ The validation and update dispatchers sort matching scripts by path and fail if
 the repository has no matching scripts. Adding a new deterministic check only
 requires adding a `scripts/validate-*.sh` file; no agent hook is involved.
 
+## Library lints
+
+`scripts/validate-clippy.sh` runs Clippy twice: over all targets with the
+default lints, then over the library targets of every workspace crate, where
+`unwrap`, `expect`, `panic!`, and `unsafe` are errors. Tests, examples, and
+binaries are exempt. Return the typed error the surrounding code uses. A site
+that must stay carries `#[expect(<lint>, reason = "...")]` on that statement or
+function, and a kept `unsafe` also has a `// SAFETY:` comment.
+
 ## Fuzzing
 
 [`fuzz/`](../fuzz) is its own Cargo workspace, so nightly and libFuzzer stay

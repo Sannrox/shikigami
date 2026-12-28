@@ -1458,17 +1458,24 @@ impl AcpHost {
                     .map_err(|e| rpc_error(-32603, e))?;
                 return Ok("end_turn");
             }
-            let park = result.park.as_ref();
-            match park.map(|p| p.kind) {
-                Some(ParkKind::PromptWait) => {
-                    return Ok(if park.expect("park").reason == "max_turns" {
+            let Some(park) = result.park.as_ref() else {
+                if result.termination == RunTermination::Completed {
+                    return Ok("end_turn");
+                }
+                return Err(rpc_error(
+                    -32603,
+                    format!("unexpected termination {}", result.termination.as_str()),
+                ));
+            };
+            match park.kind {
+                ParkKind::PromptWait => {
+                    return Ok(if park.reason == "max_turns" {
                         "max_turn_requests"
                     } else {
                         "end_turn"
                     });
                 }
-                Some(ParkKind::Ask) => {
-                    let park = park.expect("park");
+                ParkKind::Ask => {
                     let (outcome, _) =
                         request_permission(session_id, park, client, drive.cancel()).await?;
                     match outcome {
@@ -1489,8 +1496,7 @@ impl AcpHost {
                         }
                     }
                 }
-                Some(ParkKind::Plan) => {
-                    let park = park.expect("park");
+                ParkKind::Plan => {
                     let (outcome, _) =
                         request_permission(session_id, park, client, drive.cancel()).await?;
                     match outcome {
@@ -1508,8 +1514,7 @@ impl AcpHost {
                         }
                     }
                 }
-                Some(ParkKind::Escalate) => {
-                    let park = park.expect("park");
+                ParkKind::Escalate => {
                     let (outcome, answer) =
                         request_permission(session_id, park, client, drive.cancel()).await?;
                     match outcome {
@@ -1526,19 +1531,10 @@ impl AcpHost {
                         }
                     }
                 }
-                Some(ParkKind::Approval) => {
+                ParkKind::Approval => {
                     return Err(rpc_error(
                         -32603,
                         "approval parks are not mapped on ACP yet",
-                    ));
-                }
-                None => {
-                    if result.termination == RunTermination::Completed {
-                        return Ok("end_turn");
-                    }
-                    return Err(rpc_error(
-                        -32603,
-                        format!("unexpected termination {}", result.termination.as_str()),
                     ));
                 }
             }
@@ -4595,8 +4591,11 @@ async fn serve_inbound(
                 }
             }
             join = async {
-                prompt.as_mut().expect("prompt task").await
-            }, if prompt.is_some() => {
+                match prompt.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 prompt = None;
                 if let Ok(Some(resp)) = join {
                     let mut out = writer.lock().await;

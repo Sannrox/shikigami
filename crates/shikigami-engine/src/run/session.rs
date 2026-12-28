@@ -566,7 +566,7 @@ impl RunSession {
             if persisted.id.is_empty() {
                 persisted.id = format!("tool-{}-{index}", self.turns);
             }
-            persisted.args_json = tool_arguments_pointer(&part_id);
+            persisted.args_json = tool_arguments_pointer(&part_id).map_err(content_run_error)?;
             persisted_tool_calls.push(persisted);
         }
         if parts.is_empty() && turn.tool_calls.is_empty() {
@@ -747,7 +747,7 @@ impl RunSession {
             tool_calls: vec![ToolCall {
                 id: call_id,
                 name: "load_skill".into(),
-                args_json: tool_arguments_pointer(&part_id),
+                args_json: tool_arguments_pointer(&part_id).map_err(content_run_error)?,
             }],
         });
         validate_messages(&content.messages, &content.capabilities).map_err(content_run_error)?;

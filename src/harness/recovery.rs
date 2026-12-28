@@ -26,6 +26,10 @@ pub struct RecoveryDiagnosis {
 impl RecoveryDiagnosis {
     pub const SCHEMA_VERSION: u32 = RECOVERY_DIAGNOSIS_SCHEMA_VERSION;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the public signature is infallible, and plain derived fields always serialize"
+    )]
     pub fn to_json_value(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("RecoveryDiagnosis is always serializable")
     }
