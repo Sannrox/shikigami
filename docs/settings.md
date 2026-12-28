@@ -658,7 +658,8 @@ To run only those cases:
 cargo test property_
 ```
 
-No separate fuzz job is required for 1.x.
+Model endpoint responses are fuzzed separately; see
+[project-verification.md](project-verification.md#fuzzing).
 
 There are **no** tenkai environment variables for the harness process. Tenkai
 only installs or upgrades the binary; see

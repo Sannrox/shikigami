@@ -1,0 +1,2 @@
+data: {"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"function":{"name":"x"}}]}}]}
+
