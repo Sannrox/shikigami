@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,7 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
 
-use super::{HealthStatus, QueueJob, QueueLayout, QueueResult, ServeError, ServeRuntimeOptions};
+use super::{
+    HealthStatus, QueueInUse, QueueJob, QueueLayout, QueueResult, ServeError, ServeRuntimeOptions,
+};
 use crate::harness::Harness;
 use crate::run::{RunRequest, RunResult, RunTermination};
 
@@ -16,9 +19,13 @@ use crate::run::{RunRequest, RunResult, RunTermination};
 ///
 /// The serve host and control adapter use this interface instead of learning
 /// atomic admission, claim naming, retry, archival, and observation invariants.
+///
+/// Every clone shares the queue's exclusive lock, so the queue has one owner
+/// for as long as any task can still touch it.
 #[derive(Clone)]
 pub(super) struct FilesystemQueue {
     layout: QueueLayout,
+    _lock: Arc<QueueLock>,
     cache: Arc<Mutex<QueueCache>>,
 }
 
@@ -59,15 +66,15 @@ pub(super) enum Admission {
 }
 
 impl FilesystemQueue {
-    pub(super) fn new(layout: &QueueLayout) -> Self {
-        Self {
+    /// Create the directories and become the queue's only owner, or fail with
+    /// [`QueueInUse`] while another owner lives.
+    pub(super) fn open(layout: &QueueLayout) -> Result<Self, ServeError> {
+        layout.ensure()?;
+        Ok(Self {
             layout: layout.clone(),
+            _lock: Arc::new(QueueLock::acquire(&layout.root)?),
             cache: Arc::new(Mutex::new(QueueCache::default())),
-        }
-    }
-
-    pub(super) fn ensure(&self) -> Result<(), ServeError> {
-        self.layout.ensure()
+        })
     }
 
     pub(super) fn admit(
@@ -99,7 +106,7 @@ impl FilesystemQueue {
     /// with its recorded result, queue it again, or archive it to `failed/`
     /// with a reason.
     ///
-    /// Call before this process claims anything; one daemon owns the queue, so
+    /// Call before this process claims anything: it holds the queue's lock, so
     /// until then every file in `processing/` is an orphan. Each job moves by
     /// one rename, so a crash partway leaves the rest for the next start.
     pub(super) fn recover(&self, retry_limit: u32) -> Result<(), ServeError> {
@@ -458,6 +465,44 @@ impl FilesystemQueue {
     }
 }
 
+/// The exclusive lock on `queue/serve.lock`. The kernel drops it when the
+/// process dies. The file is close-on-exec, so programs a job starts do not
+/// keep it. Its content and existence mean nothing; never delete it.
+struct QueueLock(File);
+
+impl QueueLock {
+    fn acquire(root: &Path) -> Result<Self, ServeError> {
+        let unavailable = |error: std::io::Error| {
+            let message = format!("cannot lock queue {}: {error}", root.display());
+            ServeError::Io(std::io::Error::new(error.kind(), message))
+        };
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("serve.lock"))
+            .map_err(unavailable)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(TryLockError::WouldBlock) => Err(ServeError::Io(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                QueueInUse {
+                    directory: root.to_path_buf(),
+                },
+            ))),
+            Err(TryLockError::Error(error)) => Err(unavailable(error)),
+        }
+    }
+}
+
+impl Drop for QueueLock {
+    /// Closing is not enough while the process lives: a child another thread
+    /// has forked but not yet exec'd still shares the open file.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn original_job_stem(job_path: &Path) -> String {
     Path::new(&original_job_filename(job_path))
         .file_stem()
@@ -531,7 +576,7 @@ fn read_job(path: &Path) -> Result<QueueJob, String> {
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), ServeError> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
-    let mut file = std::fs::File::create(&temp)?;
+    let mut file = File::create(&temp)?;
     file.write_all(contents)?;
     file.sync_all()?;
     std::fs::rename(temp, path)?;
@@ -632,8 +677,7 @@ mod tests {
     fn admission_is_bounded_and_claims_highest_priority() {
         let directory = tempdir().unwrap();
         let layout = QueueLayout::under_state(directory.path());
-        let queue = FilesystemQueue::new(&layout);
-        queue.ensure().unwrap();
+        let queue = FilesystemQueue::open(&layout).unwrap();
 
         assert!(matches!(
             queue.admit(job("low", 1), 2).unwrap(),
@@ -659,8 +703,7 @@ mod tests {
     fn claim_next_uses_filename_priority_without_parsing_every_file() {
         let directory = tempdir().unwrap();
         let layout = QueueLayout::under_state(directory.path());
-        let queue = FilesystemQueue::new(&layout);
-        queue.ensure().unwrap();
+        let queue = FilesystemQueue::open(&layout).unwrap();
 
         let sneaky = job("sneaky-high-json", 99);
         std::fs::write(
@@ -688,8 +731,7 @@ mod tests {
     fn write_health_skips_unchanged_compact_snapshot() {
         let directory = tempdir().unwrap();
         let layout = QueueLayout::under_state(directory.path());
-        let queue = FilesystemQueue::new(&layout);
-        queue.ensure().unwrap();
+        let queue = FilesystemQueue::open(&layout).unwrap();
         let running = AtomicBool::new(true);
         let runtime = ServeRuntimeOptions::default();
 
@@ -719,8 +761,7 @@ mod tests {
     fn admission_rejects_blank_tasks_without_consuming_capacity() {
         let directory = tempdir().unwrap();
         let layout = QueueLayout::under_state(directory.path());
-        let queue = FilesystemQueue::new(&layout);
-        queue.ensure().unwrap();
+        let queue = FilesystemQueue::open(&layout).unwrap();
 
         assert!(matches!(
             queue.admit(job("  ", 0), 1).unwrap(),
@@ -843,8 +884,7 @@ mod tests {
     fn check_lifecycle(steps: Vec<Step>) {
         let directory = tempdir().unwrap();
         let layout = QueueLayout::under_state(directory.path());
-        layout.ensure().unwrap();
-        let mut queue = FilesystemQueue::new(&layout);
+        let mut queue = FilesystemQueue::open(&layout).unwrap();
         let mut live: Vec<ClaimedJob> = Vec::new();
         let mut expected: BTreeMap<String, Expected> = BTreeMap::new();
         let id = |claim: &ClaimedJob| claim.job.as_ref().unwrap().job_id.clone().unwrap();
@@ -928,11 +968,13 @@ mod tests {
                         }
                         entry.after_crash();
                     }
-                    queue = FilesystemQueue::new(&layout);
+                    drop(queue);
+                    queue = FilesystemQueue::open(&layout).unwrap();
                     for orphan in queue.orphans().unwrap().into_iter().take(recovered) {
                         queue.recover_orphan(orphan, RETRY_LIMIT).unwrap();
                     }
-                    queue = FilesystemQueue::new(&layout);
+                    drop(queue);
+                    queue = FilesystemQueue::open(&layout).unwrap();
                     queue.recover(RETRY_LIMIT).unwrap();
                 }
             }
@@ -957,8 +999,7 @@ mod tests {
     fn recovery_does_not_queue_a_job_whose_retry_is_already_queued() {
         let directory = tempdir().unwrap();
         let layout = QueueLayout::under_state(directory.path());
-        let queue = FilesystemQueue::new(&layout);
-        queue.ensure().unwrap();
+        let queue = FilesystemQueue::open(&layout).unwrap();
         queue.admit(job("task", 0), 1).unwrap();
         let claim = queue.claim_next().unwrap().unwrap();
         let retry = next_attempt(&claim.job.unwrap());
@@ -973,5 +1014,19 @@ mod tests {
         assert_eq!(queue.depth().unwrap(), 1);
         assert_eq!(queue.claim_next().unwrap().unwrap().job.unwrap(), retry);
         assert_eq!(json_files(&layout.failed).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_second_owner_gets_a_typed_error_naming_the_queue() {
+        let directory = tempdir().unwrap();
+        let layout = QueueLayout::under_state(directory.path());
+        let _owner = FilesystemQueue::open(&layout).unwrap();
+
+        let Err(ServeError::Io(error)) = FilesystemQueue::open(&layout) else {
+            panic!("a second owner must be refused");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::ResourceBusy);
+        let in_use = error.get_ref().unwrap().downcast_ref::<QueueInUse>();
+        assert_eq!(in_use.unwrap().directory, layout.root);
     }
 }

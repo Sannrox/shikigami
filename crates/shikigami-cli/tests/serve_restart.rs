@@ -130,3 +130,109 @@ api_key_env = "SERVE_RESTART_TEST_KEY"
     let reason = fs::read_to_string(queue.join("failed/operation.error.txt")).unwrap();
     assert!(reason.contains("logical_operation_id"), "{reason}");
 }
+
+/// The first daemon runs a job whose shell child outlives it. While it lives a
+/// second daemon is refused and changes nothing; right after `kill -9` a
+/// restart is accepted although the child still runs.
+#[cfg(unix)]
+#[test]
+fn a_daemon_owns_its_queue_until_it_dies() {
+    /// The job's shell child, killed even when an assertion fails.
+    struct Shell(libc::pid_t);
+    impl Shell {
+        fn is_alive(&self) -> bool {
+            unsafe { libc::kill(self.0, 0) == 0 }
+        }
+    }
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    let queue = state.join("queue");
+    let pid_file = dir.path().join("shell.pid");
+    fs::create_dir_all(queue.join("inbox")).unwrap();
+    fs::write(queue.join("inbox/job.json"), r#"{"task":"sleep"}"#).unwrap();
+    let command = format!(
+        "echo $$ > '{0}.tmp' && mv '{0}.tmp' '{0}' && exec sleep 60",
+        pid_file.display()
+    );
+    let bash = serde_json::json!({ "command": command }).to_string();
+    let script = serde_json::json!([{"tool_calls": [{"name": "bash", "args_json": bash}]}]);
+    let config = dir.path().join("shikigami.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"version = 1
+[governance]
+adapter = "local"
+[workspace]
+adapter = "directory"
+root = "{}"
+[tools]
+enabled = ["bash", "report"]
+[events]
+adapter = "none"
+[model]
+adapter = "scripted"
+script_json = '''{script}'''
+"#,
+            dir.path().join("work").display(),
+        ),
+    )
+    .unwrap();
+    let args = [
+        "--config",
+        config.to_str().unwrap(),
+        "--state",
+        state.to_str().unwrap(),
+        "serve",
+    ];
+
+    let mut first = Daemon(
+        Command::new(assert_cmd::cargo::cargo_bin!("shikigami"))
+            .current_dir(dir.path())
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !pid_file.exists() {
+        assert!(Instant::now() < deadline, "the job started no shell");
+        assert!(first.0.try_wait().unwrap().is_none(), "daemon exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    let shell = Shell(pid.trim().parse().unwrap());
+    let claimed = files(&queue.join("processing"));
+    assert_eq!(claimed.len(), 1);
+
+    // `--max-jobs 0` settles orphans and exits.
+    let start = || {
+        cargo_bin_cmd!("shikigami")
+            .current_dir(dir.path())
+            .args(args)
+            .args(["--max-jobs", "0"])
+            .timeout(Duration::from_secs(30))
+            .assert()
+    };
+    let refused = start().failure().code(1);
+    let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    assert!(stderr.contains("another serve daemon"), "{stderr}");
+    assert!(stderr.contains(queue.to_str().unwrap()), "{stderr}");
+    assert_eq!(files(&queue.join("processing")), claimed);
+    assert!(first.0.try_wait().unwrap().is_none(), "first daemon died");
+    assert!(shell.is_alive(), "the running job was disturbed");
+
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    start().success();
+    assert!(shell.is_alive(), "the child must outlive the daemon");
+    assert!(files(&queue.join("processing")).is_empty());
+    assert_eq!(files(&queue.join("failed")), ["job.error.txt", "job.json"]);
+}

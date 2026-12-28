@@ -1,8 +1,8 @@
 //! Filesystem serve poll-and-drain loop behind the thin host entry.
 //!
-//! Owns crash recovery at start, concurrency, idle poll, `max_jobs`, graceful drain, health writes,
-//! and control-task abort. Queue lifecycle and HTTP control stay in their
-//! private modules.
+//! Owns crash recovery at start, concurrency, idle poll, `max_jobs`, graceful
+//! drain, health writes, and control-task abort. Queue lifecycle and HTTP
+//! control stay in their private modules.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

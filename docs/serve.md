@@ -40,6 +40,7 @@ queue/
   done/           # successful jobs + *.result.json
   failed/         # failures / parked + *.result.json or *.error.txt
   health.json     # process health snapshot
+  serve.lock      # held by the running daemon
 ```
 
 ## Restart after a crash
@@ -59,9 +60,21 @@ Jobs archived this way have the reason in `failed/*.error.txt`. To run one
 again, check what the interrupted run did, then submit it as a new job. A crash
 during recovery is safe: the next start continues with the remaining jobs.
 
-Run one daemon per state directory, and stop the old one before starting its
-replacement. Nothing prevents a second daemon from starting, and it would treat
-the first one's running jobs as left behind by a crash.
+## One daemon per state directory
+
+A daemon holds an exclusive lock on `queue/serve.lock` while it lives. A second
+`serve` on the same state directory exits with an error that names the queue
+directory and leaves its jobs alone, including with `--max-jobs`. `serve` also
+refuses to start when the lock cannot be taken, for example on a filesystem
+without file locks. To run several daemons, give each its own `--state`.
+
+The operating system releases the lock when the daemon exits or is killed, so a
+restart needs no cleanup. Do not delete `serve.lock` while a daemon runs.
+Programs that drop job files into `inbox/` do not need the lock.
+
+Upgrading from 3.0.0 or earlier: those releases do not take the lock. Stop the
+old daemon before the first start of the new one, or the new one treats the old
+one's running jobs as left behind and may run them again.
 
 ## Job file (`inbox/*.json`)
 

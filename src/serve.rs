@@ -78,6 +78,19 @@ pub enum ServeError {
     Message(String),
 }
 
+/// Another live daemon owns this queue directory.
+///
+/// Carried as the source of a [`ServeError::Io`] with kind
+/// [`std::io::ErrorKind::ResourceBusy`].
+#[derive(Debug, Error)]
+#[error(
+    "another serve daemon is using {}; stop it first, or pass a different --state",
+    .directory.display()
+)]
+pub struct QueueInUse {
+    pub directory: PathBuf,
+}
+
 impl From<HarnessError> for ServeError {
     fn from(value: HarnessError) -> Self {
         Self::Harness(Box::new(value))
@@ -208,6 +221,9 @@ pub async fn run_serve(
 
 /// Run the local queue with bounded parallelism and optional authenticated
 /// HTTP control/intake.
+///
+/// Holds an exclusive lock on the queue directory until every task using it
+/// has ended. Fails with [`QueueInUse`] when another daemon holds the lock.
 pub async fn run_serve_with_options(
     harness: &Harness,
     layout: &QueueLayout,
@@ -216,8 +232,7 @@ pub async fn run_serve_with_options(
     control: Option<ControlOptions>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<u64, ServeError> {
-    let queue = FilesystemQueue::new(layout);
-    queue.ensure()?;
+    let queue = FilesystemQueue::open(layout)?;
     let runtime = ServeRuntimeOptions {
         concurrency: runtime.concurrency.max(1),
         queue_capacity: runtime.queue_capacity.max(1),
