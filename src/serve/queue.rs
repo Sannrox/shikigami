@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -30,8 +30,6 @@ pub(super) struct FilesystemQueue {
 
 #[derive(Default)]
 struct QueueCache {
-    inbox_mtime: Option<SystemTime>,
-    inbox_idle: bool,
     last_health: Option<String>,
     #[cfg(test)]
     inbox_file_reads: u64,
@@ -40,9 +38,7 @@ struct QueueCache {
 }
 
 impl QueueCache {
-    fn invalidate_inbox(&mut self) {
-        self.inbox_idle = false;
-        self.inbox_mtime = None;
+    fn invalidate_health(&mut self) {
         self.last_health = None;
     }
 }
@@ -106,7 +102,7 @@ impl FilesystemQueue {
         let path = self.layout.inbox.join(inbox_filename(job.priority));
         let mut cache = self.cache()?;
         write_atomic(&path, &serde_json::to_vec_pretty(&job)?)?;
-        cache.invalidate_inbox();
+        cache.invalidate_health();
         Ok(Admission::Accepted(job))
     }
 
@@ -216,7 +212,7 @@ impl FilesystemQueue {
             job_path,
             self.layout.inbox.join(inbox_filename(job.priority)),
         )?;
-        cache.invalidate_inbox();
+        cache.invalidate_health();
         Ok(())
     }
 
@@ -253,9 +249,6 @@ impl FilesystemQueue {
     }
 
     pub(super) fn claim_next(&self) -> Result<Option<ClaimedJob>, ServeError> {
-        if self.inbox_is_idle()? {
-            return Ok(None);
-        }
         let mut prioritized = Vec::new();
         for entry in std::fs::read_dir(&self.layout.inbox)? {
             let Ok(entry) = entry else {
@@ -275,7 +268,6 @@ impl FilesystemQueue {
         }
         prioritized.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let Some((_, _, source)) = prioritized.into_iter().next() else {
-            self.mark_inbox_idle()?;
             return Ok(None);
         };
         let original_name = source
@@ -289,7 +281,7 @@ impl FilesystemQueue {
         {
             let mut cache = self.cache()?;
             std::fs::rename(&source, &destination)?;
-            cache.invalidate_inbox();
+            cache.invalidate_health();
         }
         let raw = std::fs::read(&destination)?;
         self.record_inbox_read();
@@ -422,20 +414,6 @@ impl FilesystemQueue {
             inbox_json,
             processing_json: count_json(&self.layout.processing)?,
         })
-    }
-
-    fn inbox_is_idle(&self) -> Result<bool, ServeError> {
-        let mtime = dir_mtime(&self.layout.inbox);
-        let cache = self.cache()?;
-        Ok(cache.inbox_idle && cache.inbox_mtime == mtime && mtime.is_some())
-    }
-
-    fn mark_inbox_idle(&self) -> Result<(), ServeError> {
-        let mtime = dir_mtime(&self.layout.inbox);
-        let mut cache = self.cache()?;
-        cache.inbox_idle = true;
-        cache.inbox_mtime = mtime;
-        Ok(())
     }
 
     /// Take this before moving a job: a poisoned cache then refuses the move
@@ -627,12 +605,6 @@ fn count_inbox(path: &Path) -> Result<(usize, usize), ServeError> {
     Ok((entries, json))
 }
 
-fn dir_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-}
-
 fn inbox_priority_key(priority: i32) -> u32 {
     i32::MAX.abs_diff(priority)
 }
@@ -738,6 +710,26 @@ mod tests {
         assert_eq!(claimed.job.unwrap().task, "filename-high");
         assert!(queue.claim_next().unwrap().is_some());
         assert_eq!(queue.inbox_file_reads(), 2);
+    }
+
+    #[test]
+    fn a_queued_job_is_claimed_when_the_inbox_modification_time_is_unchanged() {
+        let directory = tempdir().unwrap();
+        let layout = QueueLayout::under_state(directory.path());
+        let queue = FilesystemQueue::open(&layout).unwrap();
+        assert!(queue.claim_next().unwrap().is_none());
+
+        let inbox = File::open(&layout.inbox).unwrap();
+        let modified = inbox.metadata().unwrap().modified().unwrap();
+        std::fs::write(
+            layout.inbox.join("dropped.json"),
+            serde_json::to_vec(&job("dropped", 0)).unwrap(),
+        )
+        .unwrap();
+        inbox.set_modified(modified).unwrap();
+
+        let claimed = queue.claim_next().unwrap().expect("the job is queued");
+        assert_eq!(claimed.job.unwrap().task, "dropped");
     }
 
     #[test]
