@@ -90,9 +90,9 @@ one's running jobs as left behind and may run them again.
 HTTP / control admission writes `p{sortkey}-{uuid}.json` so the daemon can
 claim the highest priority file without parsing every inbox JSON. Dropped
 files that do not use that name still claim (priority `0`, then filename
-order). The claimed job is parsed once and passed into the run; idle polls
-stat the inbox mtime instead of rereading every file. `health.json` is compact
-and rewritten only when the snapshot changes.
+order). The claimed job is parsed once and passed into the run. Every poll with
+a free worker lists the inbox by filename, without reading waiting job files.
+`health.json` is compact and rewritten only when the snapshot changes.
 
 Filesystem workers support bounded priority ordering, concurrency, local
 backpressure, and an explicit retry limit. These are host-local queue
